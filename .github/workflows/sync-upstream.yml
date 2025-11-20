@@ -1,0 +1,164 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    # 每周日北京时间 08:17，避开整点拥堵。
+    - cron: '17 0 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM_URL: https://github.com/iDvel/rime-ice.git
+
+    steps:
+      - name: Check push token
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo '::error::请按 .github/SYNC_UPSTREAM.md 配置 SYNC_TOKEN（Contents 和 Workflows 的读写权限）。'
+            exit 1
+          fi
+
+      - name: Checkout main
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Fetch branch snapshots
+        id: fetch
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags --prune origin '+refs/heads/*:refs/remotes/origin/*'
+          git fetch --no-tags "$UPSTREAM_URL" '+refs/heads/main:refs/remotes/upstream/main'
+          git checkout -B main refs/remotes/origin/main
+
+          LOCAL=$(git rev-parse HEAD)
+          UPSTREAM=$(git rev-parse refs/remotes/upstream/main)
+          SOURCE=''
+          if git show-ref --verify --quiet refs/remotes/origin/source; then
+            SOURCE=$(git rev-parse refs/remotes/origin/source)
+          fi
+          BASE=$(git merge-base "$LOCAL" "$UPSTREAM")
+          DIFF=$(git rev-list --count "$LOCAL..$UPSTREAM")
+          {
+            echo "local=$LOCAL"
+            echo "upstream=$UPSTREAM"
+            echo "source=$SOURCE"
+            echo "base=$BASE"
+            echo "diff=$DIFF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Mirror upstream to source
+        id: source
+        env:
+          UPSTREAM: ${{ steps.fetch.outputs.upstream }}
+          SOURCE: ${{ steps.fetch.outputs.source }}
+        run: |
+          if [ "$SOURCE" != "$UPSTREAM" ]; then
+            # 空的 SOURCE 表示只允许新建；远程 source 已存在时须匹配快照。
+            git push "--force-with-lease=refs/heads/source:$SOURCE" origin "$UPSTREAM:refs/heads/source"
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Squash personal changes and rebase
+        id: rebase
+        env:
+          LOCAL: ${{ steps.fetch.outputs.local }}
+          UPSTREAM: ${{ steps.fetch.outputs.upstream }}
+          BASE: ${{ steps.fetch.outputs.base }}
+        run: |
+          PERSONAL_COUNT=$(git rev-list --count "$UPSTREAM..$LOCAL")
+          MERGE_COUNT=$(git rev-list --count --merges "$UPSTREAM..$LOCAL")
+
+          if [ "$PERSONAL_COUNT" -gt 1 ] || [ "$MERGE_COUNT" -gt 0 ]; then
+            # 将 fork 独有的累计改动合成一个提交，也清理此前手动同步产生的 merge。
+            MESSAGE_COMMIT=$(git log -1 --no-merges --format=%H "$UPSTREAM..$LOCAL")
+            MESSAGE_COMMIT=${MESSAGE_COMMIT:-$LOCAL}
+            git reset --soft "$BASE"
+            if ! git diff --cached --quiet; then
+              git commit --reuse-message="$MESSAGE_COMMIT"
+            fi
+          fi
+
+          if ! git rebase --onto "$UPSTREAM" "$BASE" main; then
+            git rebase --abort
+            echo '::error::个人配置与上游冲突，远程 main 未更新。请查看失败通知中的手动处理步骤。'
+            exit 1
+          fi
+
+          # 上游全部包含在 main 中，个人提交最多一个，且没有额外 merge。
+          git merge-base --is-ancestor "$UPSTREAM" HEAD
+          test "$(git rev-list --count "$UPSTREAM..HEAD")" -le 1
+          test "$(git rev-list --count --merges "$UPSTREAM..HEAD")" -eq 0
+          NEW_LOCAL=$(git rev-parse HEAD)
+          echo "new_local=$NEW_LOCAL" >> "$GITHUB_OUTPUT"
+
+          if [ "$NEW_LOCAL" != "$LOCAL" ]; then
+            # 执行期间有人更新 main 时拒绝覆盖，让下次同步重新计算。
+            git push "--force-with-lease=refs/heads/main:$LOCAL" origin HEAD:refs/heads/main
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Notify success
+        if: steps.source.outputs.changed == 'true' || steps.rebase.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          UPSTREAM: ${{ steps.fetch.outputs.upstream }}
+          LOCAL: ${{ steps.fetch.outputs.local }}
+          NEW_LOCAL: ${{ steps.rebase.outputs.new_local }}
+          DIFF: ${{ steps.fetch.outputs.diff }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create sync-success --force --color 0E8A16 --description '上游同步成功'
+          BODY_FILE=$(mktemp)
+          sed -e "s|__REPO__|$GH_REPO|g" -e "s|__OWNER__|$OWNER|g" \
+            -e "s|__UPSTREAM__|$UPSTREAM|g" -e "s|__LOCAL__|$LOCAL|g" \
+            -e "s|__NEW_LOCAL__|$NEW_LOCAL|g" -e "s|__DIFF__|$DIFF|g" \
+            -e "s|__RUN_URL__|$RUN_URL|g" \
+            .github/issue_bodies/template-success.md > "$BODY_FILE"
+          cat "$BODY_FILE" >> "$GITHUB_STEP_SUMMARY"
+          ISSUE_URL=$(gh issue create --title '✅ 上游同步成功' --body-file "$BODY_FILE" --label sync-success)
+          gh issue close "$ISSUE_URL"
+
+      - name: Notify sync failure
+        if: failure() && steps.fetch.outcome != 'skipped' && steps.rebase.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          UPSTREAM: ${{ steps.fetch.outputs.upstream }}
+          LOCAL: ${{ steps.fetch.outputs.local }}
+          DIFF: ${{ steps.fetch.outputs.diff }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create sync-conflict --force --color FF0000 --description '上游同步失败，需检查日志'
+          BODY_FILE=$(mktemp)
+          sed -e "s|__OWNER__|$OWNER|g" -e "s|__UPSTREAM__|$UPSTREAM|g" \
+            -e "s|__LOCAL__|$LOCAL|g" -e "s|__DIFF__|$DIFF|g" \
+            -e "s|__RUN_URL__|$RUN_URL|g" \
+            .github/issue_bodies/template-failure.md > "$BODY_FILE"
+          cat "$BODY_FILE" >> "$GITHUB_STEP_SUMMARY"
+          ISSUE_URL=$(gh issue list --label sync-conflict --state open --limit 1 --json url --jq '.[0].url // empty')
+          if [ -n "$ISSUE_URL" ]; then
+            gh issue edit "$ISSUE_URL" --body-file "$BODY_FILE"
+          else
+            gh issue create --title '⚠️ 上游同步失败 - 需要手动处理' \
+              --body-file "$BODY_FILE" --assignee "$OWNER" --label sync-conflict
+          fi
